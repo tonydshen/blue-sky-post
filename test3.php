@@ -25,6 +25,7 @@ $phone   = $_POST['phone']   ?? '';
 $weixin  = $_POST['weixin']  ?? '';
 $address = $_POST['address'] ?? '';
 $locPerm = $_POST['use_location'] ?? '0';
+$article = $_POST['article'] ?? ''; // legacy: single plain-text article (old app versions)
 
 $locationText = ($locPerm === '1') ? "Houston, TX" : "my phone";
 $currentDate = date("F j, Y, g:i a");
@@ -128,6 +129,82 @@ if (!empty($uploadedLinks)) {
 }
 file_put_contents($linksDirFs . "/" . $NEW_FILENAME, $linksHtml);
 
+// 5.6 PROCESS & SAVE ARTICLES
+// Articles arrive as article_title_N / article_html_N. The HTML comes from the
+// app's rich text editor but is untrusted, so it is reduced to an allowlist of
+// formatting tags before being published. Each article gets its own page at
+// articles/<slug>-article-N.html; articles/<slug>.htm holds all of them as a
+// fragment (same pattern as images/, videos/, links/) for the BSWP template.
+$uploadedArticles = [];
+$articleIndex = 0;
+while (isset($_POST['article_html_' . $articleIndex]) || isset($_POST['article_title_' . $articleIndex])) {
+    $artTitle = trim($_POST['article_title_' . $articleIndex] ?? '');
+    $artHtml  = sanitize_article_html($_POST['article_html_' . $articleIndex] ?? '');
+    if ($artTitle !== '' || trim(strip_tags($artHtml)) !== '') {
+        $uploadedArticles[] = ['title' => $artTitle, 'html' => $artHtml];
+    }
+    $articleIndex++;
+}
+// Old app versions send one plain-text article
+if (empty($uploadedArticles) && trim($article) !== '') {
+    $paragraphs = preg_split("/\r\n|\r|\n/", trim($article));
+    $legacyHtml = '';
+    foreach ($paragraphs as $para) {
+        $legacyHtml .= '<p>' . ($para === '' ? '<br>' : htmlspecialchars($para, ENT_QUOTES)) . '</p>';
+    }
+    $uploadedArticles[] = ['title' => '', 'html' => $legacyHtml];
+}
+
+$articlesDirFs = $targetDirFs . "articles";
+if (!is_dir($articlesDirFs)) {
+    mkdir($articlesDirFs, 0755, true);
+}
+
+$authorName = trim($fname . " " . $lname);
+$articlesFragment = "";
+foreach ($uploadedArticles as $i => &$art) {
+    $art['filename'] = $slug . "-article-" . ($i + 1) . ".html";
+    $safeArtTitle = htmlspecialchars($art['title'], ENT_QUOTES);
+
+    // Standalone page for this article
+    $pageTitle = $art['title'] !== '' ? $safeArtTitle : htmlspecialchars($postTitle, ENT_QUOTES);
+    $articlePage = "<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1'>
+    <title>{$pageTitle}</title>
+    <style>
+        body { font-family: Georgia, 'Times New Roman', serif; line-height: 1.7; padding: 20px; background: #f4f4f4; color: #222; }
+        .card { max-width: 680px; margin: auto; background: white; padding: 24px 28px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        h1 { font-family: sans-serif; color: #222; margin-bottom: 4px; }
+        h3 { font-family: sans-serif; }
+        .byline { font-family: sans-serif; color: #777; font-size: 13px; margin-bottom: 24px; }
+        p { margin: 0 0 1em; }
+        ul, ol { padding-left: 1.5em; }
+        .back { font-family: sans-serif; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class='card'>
+        <p class='back'><a href='../index.html'>&larr; Back to post</a></p>
+        <h1>{$pageTitle}</h1>
+        <div class='byline'>By " . htmlspecialchars($authorName, ENT_QUOTES) . " &middot; {$currentDate}</div>
+        <div class='article-body'>{$art['html']}</div>
+    </div>
+</body>
+</html>";
+    file_put_contents($articlesDirFs . "/" . $art['filename'], $articlePage);
+
+    $articlesFragment .= "<div class=\"bswp-article\">\n";
+    if ($art['title'] !== '') {
+        $articlesFragment .= "    <h3 class=\"bswp-article-title\">{$safeArtTitle}</h3>\n";
+    }
+    $articlesFragment .= "    <div class=\"bswp-article-body\">{$art['html']}</div>\n</div>\n";
+}
+unset($art);
+file_put_contents($articlesDirFs . "/" . $NEW_FILENAME, $articlesFragment);
+
 // 6. BUILD DESCRIPTION HTML (For index.html standard layout)
 if (!empty($postDescription)) {
     $descHtml = "<div style='background: #f0f7ff; padding: 15px; border-left: 4px solid #007bff; margin-bottom: 20px; border-radius: 5px;'>\n";
@@ -143,6 +220,7 @@ $htmlContent = "
 <html>
 <head>
     <title>{$postTitle}</title>
+    <meta charset='UTF-8'>
     <meta name='viewport' content='width=device-width, initial-scale=1'>
     <style>
         body { font-family: sans-serif; line-height: 1.6; padding: 20px; background: #f4f4f4; }
@@ -159,6 +237,11 @@ $htmlContent = "
         .footer { font-size: 12px; color: #888; text-align: center; margin-top: 20px; }
         .switch-link { display: inline-block; background: #007bff; color: white; padding: 10px 15px; text-decoration: none; border-radius: 5px; margin-bottom: 20px; font-weight: bold; }
         .switch-link:hover { background: #0056b3; }
+        .article { margin-bottom: 30px; padding-bottom: 15px; border-bottom: 1px solid #eee; }
+        .article-title { font-size: 20px; color: #222; margin: 0 0 10px; }
+        .article-body p { margin: 0 0 0.9em; }
+        .article-body ul, .article-body ol { padding-left: 1.5em; }
+        .article-link { font-size: 13px; }
     </style>
 </head>
 <body>
@@ -181,12 +264,26 @@ foreach ($uploadedFiles as $item) {
     $htmlContent .= "</div>";
 }
 
+// Add articles section (HTML already sanitized in step 5.6)
+if (!empty($uploadedArticles)) {
+    $htmlContent .= "<h2>" . (count($uploadedArticles) > 1 ? "Articles" : "Article") . "</h2>";
+    foreach ($uploadedArticles as $art) {
+        $htmlContent .= "<div class='article'>";
+        if ($art['title'] !== '') {
+            $htmlContent .= "<h3 class='article-title'>" . htmlspecialchars($art['title'], ENT_QUOTES) . "</h3>";
+        }
+        $htmlContent .= "<div class='article-body'>{$art['html']}</div>";
+        $htmlContent .= "<a class='article-link' href='articles/{$art['filename']}'>Open article as its own page</a>";
+        $htmlContent .= "</div>";
+    }
+}
+
 // Add documents section if there are any documents
 if (!empty($uploadedDocuments)) {
-    $htmlContent .= "<h2>📄 Documents</h2>";
+    $htmlContent .= "<h2>Documents</h2>";
     foreach ($uploadedDocuments as $doc) {
         $htmlContent .= "<div class='document-item'>";
-        $htmlContent .= "<a href='{$doc['name']}' class='document-link'>📥 Download</a>";
+        $htmlContent .= "<a href='{$doc['name']}' class='document-link'>Download</a>";
         $htmlContent .= "<span class='document-title'>{$doc['title']}</span>";
         $htmlContent .= "</div>";
     }
@@ -199,6 +296,57 @@ $htmlContent .= "
 </html>";
 
 file_put_contents($targetDirFs . "index.html", $htmlContent);
+
+// 7.5 BUILD MANIFEST.JSON (placed alongside index.html)
+// Articles were saved in step 5.6 as articles/<slug>-article-N.html.
+$manifestArticles = [];
+foreach ($uploadedArticles as $art) {
+    $manifestArticles[] = [
+        'filename' => "articles/" . $art['filename'],
+        'title'    => $art['title'] !== '' ? $art['title'] : $postTitle,
+        'author'   => $authorName,
+        'date'     => $currentDate
+    ];
+}
+// 'article' (first article) is kept for consumers of the old single-article manifest
+$articleManifest = $manifestArticles[0] ?? null;
+
+// Separate media into images vs videos by extension (same rule used for index.html)
+$manifestImages = [];
+$manifestVideos = [];
+foreach ($uploadedFiles as $item) {
+    $ext = strtolower(pathinfo($item['name'], PATHINFO_EXTENSION));
+    if (in_array($ext, ['mp4', 'mov', 'webm'])) {
+        $manifestVideos[] = ['filename' => $item['name'], 'caption' => $item['caption']];
+    } else {
+        $manifestImages[] = ['filename' => $item['name'], 'caption' => $item['caption']];
+    }
+}
+
+$manifestDocuments = [];
+foreach ($uploadedDocuments as $doc) {
+    $manifestDocuments[] = ['filename' => $doc['name'], 'title' => $doc['title']];
+}
+
+$manifestLinks = [];
+foreach ($uploadedLinks as $lnk) {
+    $manifestLinks[] = ['URL' => $lnk['url'], 'description' => $lnk['title']];
+}
+
+$manifest = [
+    'images'    => $manifestImages,
+    'videos'    => $manifestVideos,
+    'documents' => $manifestDocuments,
+    'links'     => $manifestLinks,
+    'article'   => $articleManifest,
+    'articles'  => $manifestArticles
+];
+
+// json_encode guarantees valid, parseable JSON for downstream scripts
+file_put_contents(
+    $targetDirFs . "manifest.json",
+    json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+);
 
 // 8. EXECUTE SUBSIDIARY PIPELINES (Media Extraction, Translation, Script Scaffolding)
 extract_media_components($htmlContent, $targetDirFs, $NEW_PATH, $NEW_FILENAME);
@@ -252,6 +400,16 @@ if (!empty($uploadedDocuments)) {
     $emailBody .= "\n";
 }
 
+if (!empty($uploadedArticles)) {
+    $emailBody .= "=== ARTICLES ===\n";
+    $emailBody .= "Total Articles: " . count($uploadedArticles) . "\n";
+    foreach ($uploadedArticles as $idx => $art) {
+        $emailBody .= ($idx + 1) . ". " . ($art['title'] !== '' ? $art['title'] : '(untitled)')
+                    . " - " . $baseUrl . $folderName . "/articles/" . $art['filename'] . "\n";
+    }
+    $emailBody .= "\n";
+}
+
 $emailBody .= "=== ACCESS INFORMATION ===\n";
 $emailBody .= "Post URL: " . $indexHtmlUrl . "\n";
 $emailBody .= "Marketplace View URL: " . $phpScriptUrl . "\n";
@@ -279,6 +437,107 @@ exit;
 // ============================================================
 // HELPER PIPELINE FUNCTIONS
 // ============================================================
+
+/**
+ * Reduce article HTML from the app's editor to safe formatting markup.
+ * Keeps: p, div, br, b, strong, i, em, u, ul, ol, li, h3, h4, blockquote, span
+ * and a text-align style. Drops scripts/styles/embeds with their content,
+ * unwraps any other tag (keeping its text), and removes every other attribute
+ * (on*, href, src, class, arbitrary styles...).
+ */
+function sanitize_article_html($html) {
+    $html = trim((string)$html);
+    if ($html === '') return '';
+
+    // Without the dom extension, publish the text safely (formatting is lost)
+    if (!class_exists('DOMDocument')) {
+        $html = preg_replace('#<(script|style|iframe|noscript|template)\b.*?</\1\s*>#is', '', $html);
+        $text = html_entity_decode(strip_tags(preg_replace('#<(br|/p|/div|/li|/h[1-6])\b[^>]*>#i', "\n", $html)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $out = '';
+        foreach (preg_split("/\n/", trim($text)) as $line) {
+            $out .= '<p>' . ($line === '' ? '<br>' : htmlspecialchars($line, ENT_QUOTES)) . '</p>';
+        }
+        return $out;
+    }
+
+    $doc = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    // Use <body> itself as the container: a wrapper <div> could be closed
+    // early by a stray "</div>" in the input, dropping the rest. Document-level
+    // tags never belong in an article and would end the body early, so strip
+    // them (everything else is still sanitized below).
+    $html = preg_replace('#</?(html|head|body)\b[^>]*>#i', '', $html);
+    $doc->loadHTML(
+        '<?xml encoding="UTF-8"><html><body>' . $html . '</body></html>',
+        LIBXML_NONET
+    );
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+
+    $root = $doc->getElementsByTagName('body')->item(0);
+    if (!$root) return '';
+    sanitize_article_node($root);
+
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $doc->saveHTML($child);
+    }
+    return trim($out);
+}
+
+function sanitize_article_node(DOMNode $node) {
+    static $allowed = ['p', 'div', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li',
+                       'h3', 'h4', 'blockquote', 'span'];
+    static $dropWithContent = ['script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed',
+                               'applet', 'noscript', 'template', 'svg', 'math', 'head', 'title',
+                               'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
+                               'select', 'option', 'video', 'audio', 'img', 'canvas'];
+
+    // Copy the list first: children are removed/moved while iterating.
+    foreach (iterator_to_array($node->childNodes) as $child) {
+        if ($child instanceof DOMElement) {
+            $tag = strtolower($child->tagName);
+
+            if (in_array($tag, $dropWithContent, true)) {
+                $node->removeChild($child);
+                continue;
+            }
+
+            sanitize_article_node($child);
+
+            // Keep only a text-align value, whether from style="" or align=""
+            $align = null;
+            if (preg_match('/text-align\s*:\s*(left|center|right|justify)\b/i', $child->getAttribute('style'), $m)) {
+                $align = strtolower($m[1]);
+            } elseif (preg_match('/^\s*(left|center|right|justify)\s*$/i', $child->getAttribute('align'), $m)) {
+                $align = strtolower($m[1]);
+            }
+            $attrNames = [];
+            foreach ($child->attributes as $attr) {
+                $attrNames[] = $attr->nodeName;
+            }
+            foreach ($attrNames as $name) {
+                $child->removeAttribute($name);
+            }
+
+            // Unwrap tags that aren't allowed, and spans that no longer carry anything
+            if (!in_array($tag, $allowed, true) || ($tag === 'span' && $align === null)) {
+                while ($child->firstChild) {
+                    $node->insertBefore($child->firstChild, $child);
+                }
+                $node->removeChild($child);
+                continue;
+            }
+
+            if ($align !== null) {
+                $child->setAttribute('style', 'text-align: ' . $align . ';');
+            }
+        } elseif (!($child instanceof DOMText)) {
+            // comments, processing instructions, CDATA
+            $node->removeChild($child);
+        }
+    }
+}
 
 /**
  * Handles automatic text translation loops and scaffolds clean .htm files under /contents/
