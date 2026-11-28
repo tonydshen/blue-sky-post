@@ -2,7 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import * as VideoThumbnails from "expo-video-thumbnails";
-import RichTextEditor from "@/components/RichTextEditor";
+import RichTextEditor, { normalizeLinkUrl } from "@/components/RichTextEditor";
 import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -12,6 +12,7 @@ import {
   Image,
   KeyboardAvoidingView,
   Linking,
+  Modal,
   PanResponder,
   Platform,
   Pressable,
@@ -25,10 +26,12 @@ import {
 } from "react-native";
 
 // --- Types ---
+// A post is one ordered list of blocks. The user can arrange photos, videos,
+// documents and pieces of text in any order; the published page follows it.
 interface PostMedia {
   id: string;
+  kind: "image" | "video";
   uri: string;
-  type: "image" | "video";
   caption: string;
   name: string;
   duration?: number | null; // video length in milliseconds
@@ -36,11 +39,44 @@ interface PostMedia {
 
 interface DocumentItem {
   id: string;
+  kind: "document";
   uri: string;
   caption: string;
   name: string;
   mimeType?: string;
 }
+
+interface TextItem {
+  id: string;
+  kind: "text";
+  html: string; // formatted body from the editor
+  text: string; // plain-text version, for previews and empty checks
+}
+
+type PostItem = PostMedia | DocumentItem | TextItem;
+type ItemKind = PostItem["kind"];
+
+const KIND_LABEL: Record<ItemKind, string> = {
+  image: "Photo",
+  video: "Video",
+  document: "Document",
+  text: "Text",
+};
+const KIND_PLURAL: Record<ItemKind, string> = {
+  image: "photos",
+  video: "videos",
+  document: "documents",
+  text: "text pieces",
+};
+
+const isMedia = (i: PostItem): i is PostMedia => i.kind === "image" || i.kind === "video";
+const isTextEmpty = (t: TextItem) => !t.text.trim();
+
+// Short label for a block: caption, file name, or start of the text
+const itemLabel = (i: PostItem) =>
+  i.kind === "text"
+    ? i.text.trim().replace(/\s+/g, " ").slice(0, 80) || "Empty text"
+    : i.caption.trim() || i.name;
 
 // Stable ids let items be removed without React mixing up the
 // captions of the cards that remain.
@@ -116,35 +152,60 @@ const formatDuration = (ms?: number | null) => {
   return `${m}:${s.toString().padStart(2, "0")}`;
 };
 
-interface ArticleItem {
-  id: string;
-  title: string;
-  html: string; // formatted body from the editor
-  text: string; // plain-text version, for previews and empty checks
-}
-
-const isArticleEmpty = (a: ArticleItem) => !a.title.trim() && !a.text.trim();
-
-const articleDisplayTitle = (a: ArticleItem) =>
-  a.title.trim() || a.text.trim().split("\n")[0].slice(0, 40) || "Untitled article";
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 // Wrap each line of old plain-text articles in a paragraph
 const plainTextToHtml = (text: string) =>
   text
     .split("\n")
-    .map((line) => {
-      const esc = line
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      return `<p>${esc || "<br>"}</p>`;
-    })
+    .map((line) => `<p>${escapeHtml(line) || "<br>"}</p>`)
     .join("");
 
-interface LinkItem {
-  url: string;
-  caption: string;
-}
+// Links from the old Links table become one piece of text with a clickable
+// list, so removing that table doesn't lose anything in a saved draft.
+const linksToTextItem = (links: { url?: string; caption?: string }[]): TextItem | null => {
+  const valid = links
+    .map((l) => ({ href: normalizeLinkUrl(l.url || ""), label: (l.caption || l.url || "").trim() }))
+    .filter((l): l is { href: string; label: string } => !!l.href);
+  if (!valid.length) return null;
+  const html =
+    "<ul>" +
+    valid.map((l) => `<li><a href="${escapeHtml(l.href)}">${escapeHtml(l.label)}</a></li>`).join("") +
+    "</ul>";
+  return { id: makeId(), kind: "text", html, text: valid.map((l) => l.label).join("\n") };
+};
+
+// Turn a draft saved by an older version (separate media / document /
+// article / link lists) into the single ordered list of blocks.
+const migrateDraftItems = (d: any): PostItem[] => {
+  const oldLinks = linksToTextItem(Array.isArray(d.linkList) ? d.linkList : []);
+  if (Array.isArray(d.items)) {
+    const items: PostItem[] = d.items.map(withId);
+    return oldLinks ? [...items, oldLinks] : items;
+  }
+  const items: PostItem[] = [];
+  for (const m of d.mediaList || []) {
+    items.push(withId({ ...m, kind: m.kind || (m.type === "video" ? "video" : "image") }));
+  }
+  const oldArticles: { title?: string; html?: string; text?: string }[] = Array.isArray(d.articles)
+    ? d.articles
+    : typeof d.article === "string" && d.article.trim()
+      ? [{ html: plainTextToHtml(d.article), text: d.article }]
+      : [];
+  for (const a of oldArticles) {
+    // Text pieces have no title; keep an old title as a heading
+    const title = (a.title || "").trim();
+    const html = (title ? `<h3>${escapeHtml(title)}</h3>` : "") + (a.html || "");
+    const text = [title, a.text || ""].filter(Boolean).join("\n");
+    if (text.trim()) items.push({ id: makeId(), kind: "text", html, text });
+  }
+  for (const doc of d.documentList || []) {
+    items.push(withId({ ...doc, kind: "document" }));
+  }
+  if (oldLinks) items.push(oldLinks);
+  return items;
+};
 
 interface UserProfile {
   fname: string;
@@ -159,11 +220,9 @@ export default function BlueSkyApp() {
   const [currentTab, setCurrentTab] = useState("Home");
   const [postTitle, setPostTitle] = useState("");
   const [postDescription, setPostDescription] = useState("");
-  const [mediaList, setMediaList] = useState<PostMedia[]>([]);
-  const [documentList, setDocumentList] = useState<DocumentItem[]>([]);
-  const [linkList, setLinkList] = useState<LinkItem[]>([]);
-  const [articles, setArticles] = useState<ArticleItem[]>([]);
-  const [editingArticleId, setEditingArticleId] = useState<string | null>(null);
+  const [items, setItems] = useState<PostItem[]>([]);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [removeSheetOpen, setRemoveSheetOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [locationEnabled, setLocationEnabled] = useState(true);
   const [loaded, setLoaded] = useState(false);
@@ -189,18 +248,7 @@ export default function BlueSkyApp() {
         const d = JSON.parse(savedDraft);
         setPostTitle(d.postTitle || "");
         setPostDescription(d.postDescription || "");
-        // Drafts saved by older versions have no ids; add them.
-        setMediaList((d.mediaList || []).map(withId));
-        setDocumentList((d.documentList || []).map(withId));
-        setLinkList(d.linkList || []);
-        if (Array.isArray(d.articles)) {
-          setArticles(d.articles.map(withId));
-        } else if (typeof d.article === "string" && d.article.trim() !== "") {
-          // Older drafts held one plain-text article; convert it.
-          setArticles([
-            { id: makeId(), title: "", html: plainTextToHtml(d.article), text: d.article.trim() },
-          ]);
-        }
+        setItems(migrateDraftItems(d));
       }
       setLoaded(true);
       // If a post was created in a previous session, congratulate on return
@@ -222,21 +270,10 @@ export default function BlueSkyApp() {
     const draft = {
       postTitle,
       postDescription,
-      mediaList,
-      documentList,
-      linkList,
-      articles,
+      items,
     };
     AsyncStorage.setItem("@post_draft", JSON.stringify(draft));
-  }, [
-    loaded,
-    postTitle,
-    postDescription,
-    mediaList,
-    documentList,
-    linkList,
-    articles,
-  ]);
+  }, [loaded, postTitle, postDescription, items]);
 
   // Shows the post-creation congratulations alert once, then clears the flag
   const maybeShowCongrats = async () => {
@@ -271,20 +308,20 @@ export default function BlueSkyApp() {
     });
     if (!result.canceled) {
       const newItems: PostMedia[] = result.assets.map((asset) => {
-        const type = asset.type === "video" ? "video" : "image";
+        const kind = asset.type === "video" ? "video" : "image";
         return {
           id: makeId(),
+          kind,
           uri: asset.uri,
-          type,
           caption: "",
           name:
             asset.fileName ||
             asset.uri.split("/").pop() ||
-            (type === "video" ? "upload.mp4" : "upload.jpg"),
+            (kind === "video" ? "upload.mp4" : "upload.jpg"),
           duration: asset.duration,
         };
       });
-      setMediaList((prev) => [...prev, ...newItems]);
+      setItems((prev) => [...prev, ...newItems]);
     }
   };
 
@@ -293,103 +330,62 @@ export default function BlueSkyApp() {
   // Video icon: show only videos
   const pickVideos = () => pickMediaByType("videos");
 
-  // --- Articles ---
-  // Article icon: start a new article and open the editor
-  const newArticle = () => {
-    const item: ArticleItem = { id: makeId(), title: "", html: "", text: "" };
-    setArticles((prev) => [...prev, item]);
-    setEditingArticleId(item.id);
-    setCurrentTab("Article");
+  // --- Text pieces ---
+  // Text icon: add a new piece of text at the end and open the editor
+  const newText = () => {
+    const item: TextItem = { id: makeId(), kind: "text", html: "", text: "" };
+    setItems((prev) => [...prev, item]);
+    setEditingTextId(item.id);
+    setCurrentTab("Text");
   };
 
-  const editArticle = (id: string) => {
+  const editText = (id: string) => {
     if (uploading) return;
-    setEditingArticleId(id);
-    setCurrentTab("Article");
+    setEditingTextId(id);
+    setCurrentTab("Text");
   };
 
-  const updateArticle = (id: string, patch: Partial<ArticleItem>) =>
-    setArticles((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+  const updateItem = (id: string, patch: Partial<PostItem>) =>
+    setItems((prev) => prev.map((i) => (i.id === id ? ({ ...i, ...patch } as PostItem) : i)));
 
-  // Leaving the editor discards an article that is still completely empty
-  const closeArticle = () => {
-    setArticles((prev) => prev.filter((a) => a.id !== editingArticleId || !isArticleEmpty(a)));
-    setEditingArticleId(null);
+  // Leaving the editor discards a piece of text that is still empty
+  const closeText = () => {
+    setItems((prev) =>
+      prev.filter((i) => i.id !== editingTextId || i.kind !== "text" || !isTextEmpty(i)),
+    );
+    setEditingTextId(null);
     setCurrentTab("Home");
   };
 
-  // Deleting written work can't be undone, so always confirm
-  const removeArticle = (id: string, after?: () => void) => {
-    const a = articles.find((x) => x.id === id);
-    if (!a) return;
-    if (isArticleEmpty(a)) {
-      setArticles((prev) => prev.filter((x) => x.id !== id));
+  // Remove one block. Written text can't be recovered, so confirm that.
+  const removeItem = (id: string, after?: () => void) => {
+    const item = items.find((i) => i.id === id);
+    if (!item) return;
+    const doRemove = () => {
+      setItems((prev) => prev.filter((i) => i.id !== id));
       after?.();
-      return;
-    }
-    Alert.alert(
-      "Delete article?",
-      `"${articleDisplayTitle(a)}" will be deleted. This can't be undone.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Delete",
-          style: "destructive",
-          onPress: () => {
-            setArticles((prev) => prev.filter((x) => x.id !== id));
-            after?.();
-          },
-        },
-      ],
-    );
-  };
-
-  const removeAllArticles = () =>
-    Alert.alert(
-      "Delete all articles?",
-      `All ${articles.length} articles will be deleted. This can't be undone.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        { text: "Delete All", style: "destructive", onPress: () => setArticles([]) },
-      ],
-    );
-
-  const updateMediaCaption = (id: string, caption: string) =>
-    setMediaList((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, caption } : m)),
-    );
-
-  // Remove one photo or video the user changed their mind about
-  const removeMedia = (id: string) =>
-    setMediaList((prev) => prev.filter((m) => m.id !== id));
-
-  // Remove every photo and/or every video after confirming.
-  // (Android alerts allow at most 3 buttons, so with both kinds present the
-  // user picks photos or videos.)
-  const removeAllMedia = () => {
-    const hasPhotos = mediaList.some((m) => m.type === "image");
-    const hasVideos = mediaList.some((m) => m.type === "video");
-    const removeType = (type: PostMedia["type"]) => () =>
-      setMediaList((prev) => prev.filter((m) => m.type !== type));
-
-    if (hasPhotos && hasVideos) {
-      Alert.alert("Remove all?", "Choose what to remove from this post.", [
-        { text: "Cancel", style: "cancel" },
-        { text: "All photos", style: "destructive", onPress: removeType("image") },
-        { text: "All videos", style: "destructive", onPress: removeType("video") },
-      ]);
+    };
+    if (item.kind === "text" && !isTextEmpty(item)) {
+      Alert.alert(
+        "Delete this text?",
+        `"${itemLabel(item).slice(0, 60)}…" will be deleted. This can't be undone.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Delete", style: "destructive", onPress: doRemove },
+        ],
+      );
     } else {
-      const what = hasVideos ? "videos" : "photos";
-      Alert.alert(`Remove all ${what}?`, `All selected ${what} will be removed from this post.`, [
-        { text: "Cancel", style: "cancel" },
-        { text: "Remove All", style: "destructive", onPress: () => setMediaList([]) },
-      ]);
+      doRemove();
     }
   };
 
-  // Move a photo/video from one position to another (upload order follows)
-  const moveMedia = (from: number, to: number) =>
-    setMediaList((prev) => {
+  // Remove all blocks of the chosen kinds (picked in the Remove sheet)
+  const removeKinds = (kinds: ItemKind[]) =>
+    setItems((prev) => prev.filter((i) => !kinds.includes(i.kind)));
+
+  // Move a block from one position to another (the published post follows)
+  const moveItem = (from: number, to: number) =>
+    setItems((prev) => {
       if (to < 0 || to >= prev.length || from === to) return prev;
       const next = [...prev];
       const [item] = next.splice(from, 1);
@@ -397,51 +393,12 @@ export default function BlueSkyApp() {
       return next;
     });
 
-  // Long-press a photo/video (or tap "Arrange") to open the arrange screen
+  // Long-press any block (or tap "Arrange") to open the arrange screen
   const [arrangeFocusId, setArrangeFocusId] = useState<string | null>(null);
   const openArrange = (id?: string) => {
-    if (uploading) return;
+    if (uploading || items.length < 2) return;
     setArrangeFocusId(id ?? null);
     setCurrentTab("Arrange");
-  };
-
-  const updateDocumentCaption = (id: string, caption: string) =>
-    setDocumentList((prev) =>
-      prev.map((d) => (d.id === id ? { ...d, caption } : d)),
-    );
-
-  const removeDocument = (id: string) =>
-    setDocumentList((prev) => prev.filter((d) => d.id !== id));
-
-  const removeAllDocuments = () =>
-    Alert.alert(
-      "Remove all documents?",
-      "All selected documents will be removed from this post.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Remove All",
-          style: "destructive",
-          onPress: () => setDocumentList([]),
-        },
-      ],
-    );
-
-  // --- Link Functions ---
-  const addLink = () => {
-    setLinkList([...linkList, { url: "", caption: "" }]);
-  };
-
-  const updateLink = (index: number, field: keyof LinkItem, value: string) => {
-    const updated = [...linkList];
-    updated[index][field] = value;
-    setLinkList(updated);
-  };
-
-  const removeLink = (index: number) => {
-    const updated = [...linkList];
-    updated.splice(index, 1);
-    setLinkList(updated);
   };
 
   // Pick one or more documents: plain text, Word / Word-compatible, or PDF
@@ -461,6 +418,7 @@ export default function BlueSkyApp() {
         if (isAllowedDocument(name, asset.mimeType)) {
           accepted.push({
             id: makeId(),
+            kind: "document",
             uri: asset.uri,
             caption: "",
             name,
@@ -471,7 +429,7 @@ export default function BlueSkyApp() {
         }
       }
 
-      if (accepted.length) setDocumentList((prev) => [...prev, ...accepted]);
+      if (accepted.length) setItems((prev) => [...prev, ...accepted]);
       if (rejected.length) {
         Alert.alert(
           "Some files were not added",
@@ -499,15 +457,8 @@ export default function BlueSkyApp() {
       return;
     }
 
-    const validLinks = linkList.filter((l) => l.url.trim() !== "");
-    const validArticles = articles.filter((a) => !isArticleEmpty(a));
-    if (
-      mediaList.length === 0 &&
-      documentList.length === 0 &&
-      validLinks.length === 0 &&
-      validArticles.length === 0
-    )
-      return;
+    const postItems = items.filter((i) => i.kind !== "text" || !isTextEmpty(i));
+    if (postItems.length === 0) return;
     setUploading(true);
 
     try {
@@ -524,38 +475,39 @@ export default function BlueSkyApp() {
       });
       formData.append("use_location", locationEnabled ? "1" : "0");
 
-      mediaList.forEach((item, index) => {
-        const file = {
-          uri: item.uri,
-          type: item.type === "video" ? "video/mp4" : "image/jpeg",
-          name: item.name,
-        } as any;
-        formData.append(`file_${index}`, file);
-        formData.append(`caption_${index}`, item.caption);
-      });
+      // Each block keeps its own numbered fields (file_N, document_N,
+      // text_html_N); post_order lists them in the order the user arranged.
+      const order: { type: "media" | "document" | "text"; index: number }[] = [];
+      let mediaIndex = 0;
+      let docIndex = 0;
+      let textIndex = 0;
+      for (const item of postItems) {
+        if (isMedia(item)) {
+          const file = {
+            uri: item.uri,
+            type: item.kind === "video" ? "video/mp4" : "image/jpeg",
+            name: item.name,
+          } as any;
+          formData.append(`file_${mediaIndex}`, file);
+          formData.append(`caption_${mediaIndex}`, item.caption);
+          order.push({ type: "media", index: mediaIndex++ });
+        } else if (item.kind === "document") {
+          const file = {
+            uri: item.uri,
+            type: item.mimeType || "application/octet-stream",
+            name: item.name,
+          } as any;
+          formData.append(`document_${docIndex}`, file);
+          formData.append(`document_caption_${docIndex}`, item.caption);
+          order.push({ type: "document", index: docIndex++ });
+        } else {
+          // Formatted HTML; the server sanitizes it before publishing
+          formData.append(`text_html_${textIndex}`, item.html);
+          order.push({ type: "text", index: textIndex++ });
+        }
+      }
+      formData.append("post_order", JSON.stringify(order));
 
-      // Append documents with captions
-      documentList.forEach((doc, index) => {
-        const file = {
-          uri: doc.uri,
-          type: doc.mimeType || "application/octet-stream",
-          name: doc.name,
-        } as any;
-        formData.append(`document_${index}`, file);
-        formData.append(`document_caption_${index}`, doc.caption);
-      });
-
-      // Append links (URL + description) as plain POST fields
-      validLinks.forEach((link, index) => {
-        formData.append(`link_url_${index}`, link.url.trim());
-        formData.append(`link_caption_${index}`, link.caption);
-      });
-
-      // Append each article: title + formatted HTML (server sanitizes it)
-      validArticles.forEach((a, index) => {
-        formData.append(`article_title_${index}`, a.title.trim());
-        formData.append(`article_html_${index}`, a.html);
-      });
 
       const result = await postFormData(
         "https://datacommlab.com/scripts/test3.php",
@@ -602,13 +554,12 @@ export default function BlueSkyApp() {
         />
       </View>
 
-      {/* Toolbar: row of six icons */}
+      {/* Toolbar: Photo, Video, Document, Text, Upload */}
       <View style={styles.iconBar}>
         <IconBtn icon="📷" label="Photo" onPress={pickPhotos} />
         <IconBtn icon="🎬" label="Video" onPress={pickVideos} />
         <IconBtn icon="📄" label="Document" onPress={pickDocuments} />
-        <IconBtn icon="🔗" label="Links" onPress={addLink} />
-        <IconBtn icon="📝" label="Article" onPress={newArticle} disabled={uploading} />
+        <IconBtn icon="📝" label="Text" onPress={newText} disabled={uploading} />
         <IconBtn
           icon="⬆️"
           label="Upload"
@@ -618,198 +569,126 @@ export default function BlueSkyApp() {
         />
       </View>
 
-      {/* Articles Section: tap to edit, ✕ to delete */}
-      {articles.length > 0 && (
+      {/* The post: text, photos, videos and documents in the user's order.
+          Hold any block (or tap Arrange) to move it. */}
+      {items.length > 0 && (
         <SectionHeader
-          title="Articles"
-          count={articles.length}
-          onRemoveAll={removeAllArticles}
-          disabled={uploading}
-        />
-      )}
-      {articles.map((a) => (
-        <View key={a.id} style={styles.articlePreview}>
-          <TouchableOpacity
-            style={styles.articlePreviewBody}
-            onPress={() => editArticle(a.id)}
-            disabled={uploading}
-            accessibilityRole="button"
-            accessibilityLabel={`Edit article ${articleDisplayTitle(a)}`}
-          >
-            <Text style={styles.articlePreviewIcon}>📝</Text>
-            <View style={{ flex: 1 }}>
-              <Text
-                style={[styles.articlePreviewText, !a.title.trim() && { color: "#888" }]}
-                numberOfLines={1}
-              >
-                {a.title.trim() || "Untitled article"}
-              </Text>
-              {!!a.text && (
-                <Text style={styles.articleExcerpt} numberOfLines={2}>
-                  {a.text.replace(/\s+/g, " ")}
-                </Text>
-              )}
-            </View>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.articleRemoveBtn}
-            onPress={() => removeArticle(a.id)}
-            disabled={uploading}
-            accessibilityRole="button"
-            accessibilityLabel={`Delete article ${articleDisplayTitle(a)}`}
-            hitSlop={8}
-          >
-            <Text style={[styles.articleRemoveText, uploading && { opacity: 0.4 }]}>✕</Text>
-          </TouchableOpacity>
-        </View>
-      ))}
-
-      {/* Photos & Videos Section (in upload order; hold one to rearrange) */}
-      {mediaList.length > 0 && (
-        <SectionHeader
-          title="Photos & Videos"
-          count={mediaList.length}
-          onRemoveAll={removeAllMedia}
+          title="Your Post"
+          count={items.length}
+          onRemoveAll={() => setRemoveSheetOpen(true)}
           onArrange={() => openArrange()}
           disabled={uploading}
         />
       )}
-      {mediaList.length > 1 && (
+      {items.length > 1 && (
         <Text style={styles.sectionHint}>
-          Hold a photo or video to change its position.
+          Hold any item to move it up or down. Tap text to edit it.
         </Text>
       )}
-      {mediaList.map((item) => (
-        <View key={item.id} style={styles.mediaCard}>
-          <Pressable
-            onLongPress={() => openArrange(item.id)}
-            delayLongPress={500}
-            disabled={mediaList.length < 2}
-            accessibilityHint="Hold to rearrange photos and videos"
-          >
-            {item.type === "video" ? (
-              <VideoThumbnail video={item} />
-            ) : (
-              <Image source={{ uri: item.uri }} style={styles.preview} />
-            )}
-          </Pressable>
+      {items.map((item) => {
+        const hold = {
+          onLongPress: () => openArrange(item.id),
+          delayLongPress: 500,
+          accessibilityHint: "Hold to rearrange the post",
+        };
+        const remove = (
           <RemoveBtn
-            label={`Remove ${item.type === "video" ? "video" : "photo"} ${item.name}`}
-            onPress={() => removeMedia(item.id)}
+            label={`Remove ${KIND_LABEL[item.kind].toLowerCase()} ${itemLabel(item)}`}
+            onPress={() => removeItem(item.id)}
             disabled={uploading}
           />
-          <TextInput
-            style={styles.input}
-            placeholder="Add caption..."
-            value={item.caption}
-            onChangeText={(t) => updateMediaCaption(item.id, t)}
-          />
-        </View>
-      ))}
+        );
 
-      {/* Documents Section */}
-      {documentList.length > 0 && (
-        <SectionHeader
-          title="Documents"
-          count={documentList.length}
-          onRemoveAll={removeAllDocuments}
-          disabled={uploading}
-        />
-      )}
-      {documentList.map((doc) => (
-        <View key={doc.id} style={styles.mediaCard}>
-          <View style={styles.documentPreview}>
-            <Text style={styles.documentIcon}>📄</Text>
-            <Text style={styles.documentFileName} numberOfLines={1}>
-              {doc.name}
-            </Text>
-          </View>
-          <RemoveBtn
-            label={`Remove document ${doc.name}`}
-            onPress={() => removeDocument(doc.id)}
-            disabled={uploading}
-          />
-          <TextInput
-            style={styles.input}
-            placeholder="Add document name, title, author, or description (optional)..."
-            value={doc.caption}
-            onChangeText={(t) => updateDocumentCaption(doc.id, t)}
-          />
-        </View>
-      ))}
-
-      {/* Links Section */}
-      {linkList.length > 0 && (
-        <View style={styles.linkTable}>
-          <View style={styles.linkHeaderRow}>
-            <Text style={[styles.linkHeaderCell, { flex: 1 }]}>URL</Text>
-            <Text style={[styles.linkHeaderCell, { flex: 1 }]}>Description</Text>
-            <View style={styles.linkRemoveSpacer} />
-          </View>
-          {linkList.map((link, index) => (
-            <View key={index} style={styles.linkRow}>
-              <TextInput
-                style={styles.linkCell}
-                placeholder="https://..."
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                value={link.url}
-                onChangeText={(t) => updateLink(index, "url", t)}
-              />
-              <TextInput
-                style={styles.linkCell}
-                placeholder="Description"
-                value={link.caption}
-                onChangeText={(t) => updateLink(index, "caption", t)}
-              />
-              <TouchableOpacity
-                style={styles.linkRemoveBtn}
-                onPress={() => removeLink(index)}
+        if (item.kind === "text") {
+          return (
+            <View key={item.id} style={styles.textCard}>
+              <Pressable
+                {...hold}
+                onPress={() => editText(item.id)}
+                disabled={uploading}
+                accessibilityRole="button"
+                accessibilityLabel={`Edit text: ${itemLabel(item)}`}
+                style={styles.textCardBody}
               >
-                <Text style={styles.removeBtnText}>✕</Text>
-              </TouchableOpacity>
+                <Text style={styles.textCardText} numberOfLines={5}>
+                  {item.text.trim()}
+                </Text>
+                <Text style={styles.textCardEdit}>Tap to edit</Text>
+              </Pressable>
+              {remove}
             </View>
-          ))}
-        </View>
-      )}
+          );
+        }
+
+        if (item.kind === "document") {
+          return (
+            <View key={item.id} style={styles.mediaCard}>
+              <Pressable {...hold} style={styles.documentPreview}>
+                <Text style={styles.documentIcon}>📄</Text>
+                <Text style={styles.documentFileName} numberOfLines={1}>
+                  {item.name}
+                </Text>
+              </Pressable>
+              {remove}
+              <TextInput
+                style={styles.input}
+                placeholder="Add document name, title, author, or description (optional)..."
+                value={item.caption}
+                onChangeText={(t) => updateItem(item.id, { caption: t })}
+              />
+            </View>
+          );
+        }
+
+        return (
+          <View key={item.id} style={styles.mediaCard}>
+            <Pressable {...hold}>
+              {item.kind === "video" ? (
+                <VideoThumbnail video={item} />
+              ) : (
+                <Image source={{ uri: item.uri }} style={styles.preview} />
+              )}
+            </Pressable>
+            {remove}
+            <TextInput
+              style={styles.input}
+              placeholder="Add caption..."
+              value={item.caption}
+              onChangeText={(t) => updateItem(item.id, { caption: t })}
+            />
+          </View>
+        );
+      })}
     </ScrollView>
   );
 
-  // Article editor: title + formatted body
-  const renderArticle = () => {
-    const a = articles.find((x) => x.id === editingArticleId);
-    if (!a) return null;
+  // Text editor: formatted text with links (no title)
+  const renderText = () => {
+    const t = items.find((x) => x.id === editingTextId);
+    if (!t || t.kind !== "text") return null;
     return (
       <View style={styles.content}>
         <View style={styles.articleHeader}>
-          <Text style={styles.articleHeaderTitle}>Write Article</Text>
+          <Text style={styles.articleHeaderTitle}>Text</Text>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             <TouchableOpacity
               style={styles.articleDeleteBtn}
-              onPress={() => removeArticle(a.id, closeArticle)}
+              onPress={() => removeItem(t.id, closeText)}
               accessibilityRole="button"
-              accessibilityLabel="Delete this article"
+              accessibilityLabel="Delete this text"
             >
               <Text style={styles.articleDeleteText}>Delete</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.articleDoneBtn} onPress={closeArticle}>
+            <TouchableOpacity style={styles.articleDoneBtn} onPress={closeText}>
               <Text style={styles.btnText}>Done</Text>
             </TouchableOpacity>
           </View>
         </View>
-        <TextInput
-          style={styles.articleTitleInput}
-          placeholder="Article title"
-          value={a.title}
-          onChangeText={(t) => updateArticle(a.id, { title: t })}
-          maxLength={150}
-          returnKeyType="next"
-        />
         <RichTextEditor
-          key={a.id}
-          initialHtml={a.html}
-          onChange={(html, text) => updateArticle(a.id, { html, text })}
+          key={t.id}
+          initialHtml={t.html}
+          placeholder="Start writing..."
+          onChange={(html, text) => updateItem(t.id, { html, text })}
         />
       </View>
     );
@@ -923,15 +802,24 @@ export default function BlueSkyApp() {
 
       {/* 2. Content Area */}
       {currentTab === "Home" && renderHome()}
-      {currentTab === "Article" && renderArticle()}
+      {currentTab === "Text" && renderText()}
       {currentTab === "Arrange" && (
-        <ArrangeMedia
-          items={mediaList}
+        <ArrangeItems
+          items={items}
           focusId={arrangeFocusId}
-          onMove={moveMedia}
+          onMove={moveItem}
           onDone={() => setCurrentTab("Home")}
         />
       )}
+      <RemoveSheet
+        visible={removeSheetOpen}
+        items={items}
+        onClose={() => setRemoveSheetOpen(false)}
+        onRemove={(kinds) => {
+          setRemoveSheetOpen(false);
+          removeKinds(kinds);
+        }}
+      />
       {currentTab === "Profile" && renderProfile()}
       {currentTab === "Settings" && renderSettings()}
       {currentTab === "Postcards" && (
@@ -1073,10 +961,17 @@ const VideoThumbnail = ({ video }: { video: PostMedia }) => {
 const ARRANGE_ROW_H = 72;
 
 // Small square thumbnail for an arrange row
-const MediaThumbSmall = ({ item }: { item: PostMedia }) => {
-  const isVideo = item.type === "video";
+const ItemThumbSmall = ({ item }: { item: PostItem }) => {
+  const isVideo = item.kind === "video";
   // Hooks can't be conditional, so only videos pass a real uri.
-  const { thumbUri } = useVideoThumbnail(isVideo ? item.uri : "");
+  const { thumbUri } = useVideoThumbnail(item.kind === "video" ? item.uri : "");
+  if (item.kind === "text" || item.kind === "document") {
+    return (
+      <View style={[styles.arrangeThumb, styles.arrangeThumbPlain]}>
+        <Text style={{ fontSize: 24 }}>{item.kind === "text" ? "📝" : "📄"}</Text>
+      </View>
+    );
+  }
   const src = isVideo ? thumbUri : item.uri;
   return (
     <View style={styles.arrangeThumb}>
@@ -1108,7 +1003,7 @@ const ArrangeRow = ({
   onDragEnd,
   onMove,
 }: {
-  item: PostMedia;
+  item: PostItem;
   index: number;
   count: number;
   offset: number;
@@ -1136,8 +1031,8 @@ const ArrangeRow = ({
     }),
   ).current;
 
-  const kind = item.type === "video" ? "Video" : "Photo";
-  const label = item.caption.trim() || item.name;
+  const kind = KIND_LABEL[item.kind];
+  const label = itemLabel(item);
 
   return (
     <Animated.View
@@ -1150,11 +1045,11 @@ const ArrangeRow = ({
       ]}
     >
       <Text style={styles.arrangeIndex}>{index + 1}</Text>
-      <MediaThumbSmall item={item} />
+      <ItemThumbSmall item={item} />
       <View style={{ flex: 1, marginLeft: 10 }}>
         <Text style={styles.arrangeKind}>
           {kind}
-          {item.type === "video" && item.duration ? ` · ${formatDuration(item.duration)}` : ""}
+          {item.kind === "video" && item.duration ? ` · ${formatDuration(item.duration)}` : ""}
         </Text>
         <Text style={styles.arrangeLabel} numberOfLines={1}>
           {label}
@@ -1193,13 +1088,13 @@ const ArrangeRow = ({
   );
 };
 
-const ArrangeMedia = ({
+const ArrangeItems = ({
   items,
   focusId,
   onMove,
   onDone,
 }: {
-  items: PostMedia[];
+  items: PostItem[];
   focusId: string | null;
   onMove: (from: number, to: number) => void;
   onDone: () => void;
@@ -1244,7 +1139,7 @@ const ArrangeMedia = ({
   return (
     <View style={styles.content}>
       <View style={styles.articleHeader}>
-        <Text style={styles.articleHeaderTitle}>Arrange Photos & Videos</Text>
+        <Text style={styles.articleHeaderTitle}>Arrange Your Post</Text>
         <TouchableOpacity style={styles.articleDoneBtn} onPress={onDone}>
           <Text style={styles.btnText}>Done</Text>
         </TouchableOpacity>
@@ -1271,6 +1166,70 @@ const ArrangeMedia = ({
         ))}
       </ScrollView>
     </View>
+  );
+};
+
+// Bottom sheet for "Remove all": one button per kind present, plus everything.
+// (A native alert can't show this many choices on Android.)
+const RemoveSheet = ({
+  visible,
+  items,
+  onClose,
+  onRemove,
+}: {
+  visible: boolean;
+  items: PostItem[];
+  onClose: () => void;
+  onRemove: (kinds: ItemKind[]) => void;
+}) => {
+  const order: ItemKind[] = ["text", "image", "video", "document"];
+  const counts = order
+    .map((k) => ({ kind: k, n: items.filter((i) => i.kind === k).length }))
+    .filter((c) => c.n > 0);
+
+  // Written text can't be recovered, so confirm when it would be deleted
+  const choose = (kinds: ItemKind[], title: string) => {
+    const losesText = items.some(
+      (i) => kinds.includes(i.kind) && i.kind === "text" && !isTextEmpty(i),
+    );
+    if (!losesText) return onRemove(kinds);
+    onClose();
+    Alert.alert(`${title}?`, "Your written text will be deleted. This can't be undone.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => onRemove(kinds) },
+    ]);
+  };
+
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={styles.sheetBackdrop} onPress={onClose}>
+        <Pressable style={styles.sheet}>
+          <Text style={styles.sheetTitle}>Remove from your post</Text>
+          {counts.map(({ kind, n }) => (
+            <TouchableOpacity
+              key={kind}
+              style={styles.sheetBtn}
+              onPress={() => choose([kind], `Remove all ${KIND_PLURAL[kind]}`)}
+            >
+              <Text style={styles.sheetBtnText}>
+                Remove all {KIND_PLURAL[kind]} ({n})
+              </Text>
+            </TouchableOpacity>
+          ))}
+          {counts.length > 1 && (
+            <TouchableOpacity
+              style={styles.sheetBtn}
+              onPress={() => choose(counts.map((c) => c.kind), "Remove everything")}
+            >
+              <Text style={styles.sheetBtnText}>Remove everything ({items.length})</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity style={styles.sheetCancel} onPress={onClose}>
+            <Text style={styles.sheetCancelText}>Cancel</Text>
+          </TouchableOpacity>
+        </Pressable>
+      </Pressable>
+    </Modal>
   );
 };
 
@@ -1448,52 +1407,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginVertical: 10,
   },
-  linkTable: {
-    borderWidth: 1,
-    borderColor: "#ddd",
-    borderRadius: 8,
-    overflow: "hidden",
-    marginBottom: 10,
-  },
-  linkHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#eafaef",
-    paddingVertical: 8,
-    paddingHorizontal: 8,
-  },
-  linkHeaderCell: {
-    fontWeight: "bold",
-    color: "#218838",
-    fontSize: 13,
-    paddingHorizontal: 4,
-  },
-  linkRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderTopWidth: 1,
-    borderTopColor: "#eee",
-    paddingVertical: 6,
-    paddingHorizontal: 8,
-  },
-  linkCell: {
-    flex: 1,
-    backgroundColor: "#f9f9f9",
-    borderRadius: 5,
-    padding: 8,
-    borderWidth: 1,
-    borderColor: "#eee",
-    fontSize: 13,
-    marginHorizontal: 4,
-  },
-  linkRemoveBtn: {
-    width: 30,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  linkRemoveSpacer: {
-    width: 30,
-  },
   btnText: { color: "#fff", fontWeight: "bold", fontSize: 16 },
   row: {
     flexDirection: "row",
@@ -1597,6 +1510,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   arrangeThumbImg: { width: "100%", height: "100%" },
+  arrangeThumbPlain: { backgroundColor: "#eef4ff" },
   arrangeThumbBadge: {
     position: "absolute",
     right: 3,
@@ -1685,26 +1599,33 @@ const styles = StyleSheet.create({
     color: "#666",
     marginTop: 4,
   },
-  articlePreview: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#eef4ff",
-    borderRadius: 8,
-    padding: 12,
+  textCard: {
     marginBottom: 15,
+    backgroundColor: "#eef4ff",
+    borderRadius: 10,
     borderLeftWidth: 4,
     borderLeftColor: "#007bff",
   },
-  articlePreviewIcon: {
-    fontSize: 18,
-    marginRight: 8,
-  },
-  articlePreviewText: {
+  textCardBody: { padding: 12, paddingRight: 48 },
+  textCardText: { fontSize: 15, lineHeight: 21, color: "#222" },
+  textCardEdit: { fontSize: 11, color: "#007bff", marginTop: 6 },
+  sheetBackdrop: {
     flex: 1,
-    fontSize: 14,
-    fontWeight: "500",
-    color: "#333",
+    backgroundColor: "rgba(0,0,0,0.4)",
+    justifyContent: "flex-end",
   },
+  sheet: {
+    backgroundColor: "#fff",
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
+    padding: 16,
+    paddingBottom: 30,
+  },
+  sheetTitle: { fontSize: 15, fontWeight: "bold", color: "#444", marginBottom: 8 },
+  sheetBtn: { paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: "#eee" },
+  sheetBtnText: { fontSize: 16, color: "#ff4757" },
+  sheetCancel: { paddingVertical: 14, marginTop: 6, alignItems: "center" },
+  sheetCancelText: { fontSize: 16, color: "#007bff", fontWeight: "600" },
   articleHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -1722,16 +1643,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     borderRadius: 8,
   },
-  articleTitleInput: {
-    fontSize: 18,
-    fontWeight: "bold",
-    padding: 10,
-    backgroundColor: "#f9f9f9",
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "#ddd",
-    marginBottom: 10,
-  },
   articleDeleteBtn: {
     paddingVertical: 8,
     paddingHorizontal: 14,
@@ -1741,16 +1652,4 @@ const styles = StyleSheet.create({
     borderColor: "#ff4757",
   },
   articleDeleteText: { color: "#ff4757", fontWeight: "bold", fontSize: 15 },
-  articlePreviewBody: { flex: 1, flexDirection: "row", alignItems: "center" },
-  articleExcerpt: { fontSize: 12, color: "#666", marginTop: 2 },
-  articleRemoveBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    marginLeft: 8,
-    backgroundColor: "rgba(0,0,0,0.08)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  articleRemoveText: { color: "#555", fontWeight: "bold", fontSize: 15 },
 });

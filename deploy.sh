@@ -21,6 +21,9 @@ git fetch origin main
 echo "Syncing code with GitHub (Force Reset)..."
 git reset --hard origin/main
 
+echo "Installing test3.php..."
+cp test3.php /var/www/html/scripts/test3.php
+
 echo "--------------------------------------"
 echo "✅ Deployment Successful at $(date)"
 echo "--------------------------------------"
