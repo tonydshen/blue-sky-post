@@ -23,6 +23,7 @@ git reset --hard origin/main
 
 echo "Installing test3.php..."
 cp test3.php /var/www/html/scripts/test3.php
+cp bsp-register.php /var/www/html/scripts/bsp-register.php
 
 echo "--------------------------------------"
 echo "✅ Deployment Successful at $(date)"
