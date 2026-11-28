@@ -35,8 +35,9 @@ export default function TabLayout() {
         headerShown: false, // This kills the "Tab One / Tab Two" bar
         tabBarHideOnKeyboard: true, // Hides the tab bar when the keyboard is shown
         tabBarShowLabel: false, // Optional: hides the bottom text if you prefer just icons
-        // ADD THIS LINE TO REMOVE THE </> ICONS AND RECLAIM SPACE:
-        // tabBarStyle: { display: "none" },
+        // Hide the router's tab bar (Tab One / Tab Two). The app opens on
+        // Tab One (index), which has its own footer navigation.
+        tabBarStyle: { display: "none" },
       }}
     >
       <Tabs.Screen

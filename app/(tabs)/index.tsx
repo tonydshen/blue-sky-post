@@ -25,6 +25,9 @@ import {
   View,
 } from "react-native";
 
+// The Accounts tab (social accounts) is hidden for now; set to true to show it.
+const SHOW_ACCOUNTS_TAB = false;
+
 // --- Types ---
 // A post is one ordered list of blocks. The user can arrange photos, videos,
 // documents and pieces of text in any order; the published page follows it.
@@ -822,12 +825,7 @@ export default function BlueSkyApp() {
       />
       {currentTab === "Profile" && renderProfile()}
       {currentTab === "Settings" && renderSettings()}
-      {currentTab === "Postcards" && (
-        <View style={styles.content}>
-          <Text>My Postcards (Placeholder)</Text>
-        </View>
-      )}
-      {currentTab === "Accounts" && (
+      {SHOW_ACCOUNTS_TAB && currentTab === "Accounts" && (
         <View style={styles.content}>
           <Text>My Social Accounts (Placeholder)</Text>
         </View>
@@ -842,23 +840,19 @@ export default function BlueSkyApp() {
           onPress={() => setCurrentTab("Home")}
         />
         <Tab
-          icon="📜"
-          label="Cards"
-          active={currentTab === "Postcards"}
-          onPress={() => setCurrentTab("Postcards")}
-        />
-        <Tab
           icon="👤"
           label="Profile"
           active={currentTab === "Profile"}
           onPress={() => setCurrentTab("Profile")}
         />
-        <Tab
-          icon="🔑"
-          label="Accounts"
-          active={currentTab === "Accounts"}
-          onPress={() => setCurrentTab("Accounts")}
-        />
+        {SHOW_ACCOUNTS_TAB && (
+          <Tab
+            icon="🔑"
+            label="Accounts"
+            active={currentTab === "Accounts"}
+            onPress={() => setCurrentTab("Accounts")}
+          />
+        )}
         <Tab
           icon="⚙️"
           label="Settings"
