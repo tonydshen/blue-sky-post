@@ -123,6 +123,8 @@ const isAllowedDocument = (name: string, mimeType?: string | null) => {
   );
 };
 
+const UPLOAD_URL = "https://datacommlab.com/scripts/test3.php";
+
 // Expo SDK 58 replaces the global fetch with expo/fetch, which rejects React
 // Native's { uri, name, type } file parts ("Unsupported FormDataPart
 // implementation"). XMLHttpRequest is still React Native's own and streams
@@ -464,7 +466,32 @@ export default function BlueSkyApp() {
     if (postItems.length === 0) return;
     setUploading(true);
 
+    // Only registered users can post; unregistered users get a link to register
+    const askToRegister = (registerUrl: string) =>
+      Alert.alert(
+        "Registration Required",
+        `Please register with Blue Sky Post before posting. Use the same email as in your profile (${profile.email.trim()}).`,
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Register", onPress: () => Linking.openURL(registerUrl) },
+        ],
+      );
+
     try {
+      // Check registration first, so large files aren't sent for nothing
+      const check = new FormData();
+      check.append("action", "check_user");
+      check.append("fname", profile.fname);
+      check.append("lname", profile.lname);
+      check.append("email", profile.email.trim());
+      check.append("phone", profile.phone);
+      const checked = await postFormData(UPLOAD_URL, check);
+      if (!checked.ok) throw new Error(checked.error);
+      if (!checked.registered) {
+        askToRegister(checked.register_url);
+        return;
+      }
+
       const formData = new FormData();
       formData.append("action", "upload");
 
@@ -512,19 +539,26 @@ export default function BlueSkyApp() {
       formData.append("post_order", JSON.stringify(order));
 
 
-      const result = await postFormData(
-        "https://datacommlab.com/scripts/test3.php",
-        formData,
-      );
+      const result = await postFormData(UPLOAD_URL, formData);
       if (result.ok) {
         // Mark that a post was created so we congratulate the user on return.
         // The user's content is intentionally retained (not cleared).
         await AsyncStorage.setItem("@show_congrats", "1");
-        // SUCCESS ALERT WITH ACTION BUTTON
-        Alert.alert("Post Live!", "Your post is ready to view.", [
-          { text: "View Post", onPress: () => Linking.openURL(result.url) },
-          { text: "Done", style: "cancel" },
-        ]);
+        // SUCCESS ALERT WITH ACTION BUTTON. A post whose title matches one of
+        // the user's earlier posts replaces it (same link).
+        const updated = result.action === "updated";
+        Alert.alert(
+          updated ? "Post Updated!" : "Post Live!",
+          updated
+            ? "Your post with this title has been updated. Its link stays the same."
+            : "Your post is ready to view.",
+          [
+            { text: "View Post", onPress: () => Linking.openURL(result.url) },
+            { text: "Done", style: "cancel" },
+          ],
+        );
+      } else if (result.registered === false && result.register_url) {
+        askToRegister(result.register_url);
       } else {
         throw new Error(result.error);
       }

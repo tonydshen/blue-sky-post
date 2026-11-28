@@ -3,6 +3,9 @@
 // Created: 05/06/2026
 // Updated: 05/25/2026 - Integrated Multi-language Translation Engine & Configuration Replacements
 // Updated: 05/25/2026 - extract_media_components and create_bswp_script functions revised
+// Updated: 11/28/2026 - Registered users only (bluesky.customers); one upload
+//                       directory per user (First_Last_ID); a post whose title
+//                       matches one of the user's existing posts updates it
 
 ini_set('display_errors', 0); // Keep clean JSON outputs for the mobile app
 error_reporting(E_ALL);
@@ -15,8 +18,14 @@ $adminEmail = "support@datacommlab.com";
 $docRoot = !empty($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '/var/www/html';
 $templatePath = $docRoot . "/booths/scripts/template2.php";
 
+$appCode = 1001; // Blue Sky Post's app code in bluesky.customers
+$dbConfigPath = $docRoot . "/includes/bluesky_db.php"; // not in git: holds the DB password
+$registerUrl = "https://datacommlab.com/scripts/bsp-register.php";
+
 // 2. CAPTURE INCOMING DATA
-$postTitle       = $_POST['post_title']       ?? 'Default Blue Sky Post';
+$action          = $_POST['action'] ?? 'upload';
+$postTitle       = trim($_POST['post_title'] ?? '');
+if ($postTitle === '') { $postTitle = 'Default Blue Sky Post'; }
 $postDescription = $_POST['post_description'] ?? '';
 $fname   = $_POST['fname']   ?? 'Guest';
 $lname   = $_POST['lname']   ?? 'User';
@@ -30,16 +39,72 @@ $article = $_POST['article'] ?? ''; // legacy: single plain-text article (old ap
 $locationText = ($locPerm === '1') ? "Houston, TX" : "my phone";
 $currentDate = date("F j, Y, g:i a");
 
-// 3. CREATE UNIQUE TARGET DIRECTORY
-$folderName = preg_replace("/[^a-zA-Z0-9]/", "", $fname) . "_" .
-              preg_replace("/[^a-zA-Z0-9]/", "", $lname) . "_" .
-              date("YmdHis");
-$targetDirFs = $baseDir . $folderName . "/"; // Filesystem path
-$NEW_PATH = "/tmp/php/uploads/" . $folderName; // Apache path
-
-if (!is_dir($targetDirFs)) {
-    mkdir($targetDirFs, 0755, true);
+// 2.5 LOOK UP THE USER
+// Only registered users can post. The user is found by the email in their
+// app profile; anyone else gets a link to the registration page.
+// action=check_user only answers "is this user registered?" so the app can
+// ask before sending any files.
+try {
+    $customer = find_customer(bluesky_pdo($dbConfigPath), $email, $appCode);
+} catch (Throwable $e) {
+    error_log("test3.php: customer lookup failed: " . $e->getMessage());
+    respond_json(['ok' => false, 'error' => "We couldn't check your registration right now. Please try again later."]);
 }
+$registerLink = $registerUrl . '?' . http_build_query([
+    'fname' => $fname, 'lname' => $lname, 'email' => $email, 'phone' => $phone,
+]);
+if ($action === 'check_user') {
+    respond_json(['ok' => true, 'registered' => (bool)$customer, 'register_url' => $registerLink]);
+}
+if (!$customer) {
+    respond_json([
+        'ok' => false,
+        'registered' => false,
+        'register_url' => $registerLink,
+        'error' => "Please register before posting. No Blue Sky Post account uses the email " .
+                   "\"$email\". Register at: $registerLink",
+    ]);
+}
+// Posts show the registered name
+$fname = $customer['first_name'];
+$lname = $customer['last_name'];
+
+// Derived from the title: names the post's folder and its files (step 5)
+$slug = strtolower($postTitle);
+$slug = preg_replace("/[^a-z0-9]+/", "-", $slug);
+$slug = trim($slug, "-");
+if (empty($slug)) { $slug = "default-blue-sky-post"; }
+
+// 3. FIND OR CREATE THE POST'S DIRECTORY
+// Each user has one directory, First_Last_ID (from their customer record).
+// Each post is a folder inside it. If the title matches one of the user's
+// posts, that post is updated in place (its URL stays the same); otherwise a
+// new folder is created.
+$userFolder = user_dir_name($customer);
+$userDirFs = $baseDir . $userFolder . "/";
+if (!is_dir($userDirFs)) {
+    mkdir($userDirFs, 0755, true);
+}
+// One upload per user at a time, so two uploads can't claim the same folder
+$userLock = fopen($userDirFs . ".lock", "c");
+if ($userLock) { flock($userLock, LOCK_EX); }
+
+$existingPost = find_post_by_title($userDirFs, $postTitle); // ['folder' => ..., 'created' => ...] or null
+$isUpdate = $existingPost !== null;
+$postFolder = $isUpdate ? $existingPost['folder'] : new_post_folder($userDirFs, $slug);
+
+$folderName = $userFolder . "/" . $postFolder;  // e.g. Tony_Shen_1/my-post
+$finalDirFs = $baseDir . $folderName;           // where the post is published
+$NEW_PATH = "/tmp/php/uploads/" . $folderName;  // Apache path
+
+// Build the post in a staging folder, then swap it into place (step 8.5):
+// an update replaces the whole post, and a failed upload leaves the
+// published post untouched.
+$targetDirFs = $userDirFs . ".staging-" . bin2hex(random_bytes(6)) . "/"; // Filesystem path
+mkdir($targetDirFs, 0755, true);
+register_shutdown_function(function () use ($targetDirFs) {
+    if (is_dir($targetDirFs)) { remove_dir($targetDirFs); } // only if never published
+});
 
 // 4. PROCESS UPLOADS
 $uploadedFiles = [];
@@ -81,11 +146,7 @@ foreach ($_FILES as $key => $file) {
     }
 }
 
-// 5. DERIVE FILENAMES & SLUGS FROM TITLE
-$slug = strtolower(trim($postTitle));
-$slug = preg_replace("/[^a-z0-9]+/", "-", $slug);
-$slug = trim($slug, "-");
-if (empty($slug)) { $slug = "default-blue-sky-post"; }
+// 5. DERIVE FILENAMES FROM THE TITLE'S SLUG (step 2.5)
 $NEW_FILENAME = $slug . ".htm";
 
 // Public crossover link addresses
@@ -387,9 +448,32 @@ if (!empty($uploadedDocuments)) {
 $profileText = "TITLE: $postTitle\nDESCRIPTION: $postDescription\nFNAME: $fname\nLNAME: $lname\nPHONE: $phone\nEMAIL: $email\nWEIXIN: $weixin\nADDRESS: $address\nURL: $postcardUrl\nFOLDER: $folderName\nDATE: $currentDate$documentsInfo";
 file_put_contents($targetDirFs . "profile.txt", $profileText);
 
+// post.json identifies the post: find_post_by_title() matches its title
+$now = date('c');
+file_put_contents($targetDirFs . "post.json", json_encode([
+    'title'       => $postTitle,
+    'customer_id' => (int)$customer['id'],
+    'created'     => $isUpdate && !empty($existingPost['created']) ? $existingPost['created'] : $now,
+    'updated'     => $now,
+], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+// 8.5 PUBLISH: swap the staged post into place (replacing an updated post)
+$oldDirFs = null;
+if ($isUpdate && is_dir($finalDirFs)) {
+    $oldDirFs = $userDirFs . ".old-" . bin2hex(random_bytes(6));
+    rename($finalDirFs, $oldDirFs);
+}
+if (!rename(rtrim($targetDirFs, "/"), $finalDirFs)) {
+    if ($oldDirFs) { rename($oldDirFs, $finalDirFs); } // put the old post back
+    error_log("test3.php: could not publish $targetDirFs to $finalDirFs");
+    respond_json(['ok' => false, 'error' => "Your post couldn't be saved. Please try again."]);
+}
+if ($oldDirFs) { remove_dir($oldDirFs); }
+if ($userLock) { flock($userLock, LOCK_UN); fclose($userLock); }
+
 // Build Email Content
-$emailSubject = "New Blue Sky Post: " . $postTitle;
-$emailBody = "A new post has been submitted.\n\n";
+$emailSubject = ($isUpdate ? "Updated" : "New") . " Blue Sky Post: " . $postTitle;
+$emailBody = $isUpdate ? "A post has been updated.\n\n" : "A new post has been submitted.\n\n";
 
 $emailBody .= "=== POST INFORMATION ===\n";
 $emailBody .= "Title: " . $postTitle . "\n";
@@ -452,17 +536,113 @@ $headers .= "Content-Type: text/plain; charset=UTF-8\r\n";
 mail($adminEmail, $emailSubject, $emailBody, $headers);
 
 // 10. RESPOND TO MOBILE APP
-header('Content-Type: application/json');
-echo json_encode([
+respond_json([
     'ok' => true,
-    'url' => $postcardUrl
+    'url' => $postcardUrl,
+    'action' => $isUpdate ? 'updated' : 'created'
 ]);
-exit;
 
 
 // ============================================================
 // HELPER PIPELINE FUNCTIONS
 // ============================================================
+
+function respond_json(array $data) {
+    header('Content-Type: application/json');
+    echo json_encode($data, JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+/**
+ * Connects to the bluesky database. The settings (and password) live in
+ * $DOCUMENT_ROOT/includes/bluesky_db.php, outside git; see
+ * includes/bluesky_db.php.example.
+ */
+function bluesky_pdo($configPath) {
+    if (!is_readable($configPath)) {
+        throw new RuntimeException("missing DB config $configPath");
+    }
+    $c = include $configPath;
+    return new PDO(
+        "mysql:host={$c['host']};dbname={$c['dbname']};charset=utf8mb4",
+        $c['user'],
+        $c['pass'],
+        [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ]
+    );
+}
+
+/** The user's customer record for this app, or null (email match ignores case). */
+function find_customer(PDO $pdo, $email, $appCode) {
+    $email = trim((string)$email);
+    if ($email === '') return null;
+    $stmt = $pdo->prepare(
+        "SELECT id, first_name, last_name, email FROM customers WHERE email = ? AND app_code = ? LIMIT 1"
+    );
+    $stmt->execute([$email, $appCode]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+/** First_Last_ID, e.g. Tony_Shen_12. Letters and digits only in the names. */
+function user_dir_name(array $customer) {
+    $parts = [];
+    foreach ([$customer['first_name'], $customer['last_name']] as $name) {
+        $clean = preg_replace("/[^a-zA-Z0-9]/", "", (string)$name);
+        if ($clean !== '') $parts[] = $clean;
+    }
+    if (!$parts) $parts[] = "User"; // e.g. a name written only in Chinese
+    $parts[] = (int)$customer['id'];
+    return implode("_", $parts);
+}
+
+/** Titles match ignoring case and extra spaces. */
+function normalize_title($title) {
+    $title = trim(preg_replace('/\s+/u', ' ', (string)$title));
+    return function_exists('mb_strtolower') ? mb_strtolower($title, 'UTF-8') : strtolower($title);
+}
+
+/**
+ * The user's existing post with this title: ['folder' => name, 'created' => date],
+ * or null. Each post folder has a post.json naming its title.
+ */
+function find_post_by_title($userDirFs, $title) {
+    $want = normalize_title($title);
+    foreach (glob($userDirFs . "*/post.json") ?: [] as $file) {
+        $info = json_decode((string)file_get_contents($file), true);
+        if (is_array($info) && isset($info['title']) && normalize_title($info['title']) === $want) {
+            return ['folder' => basename(dirname($file)), 'created' => $info['created'] ?? null];
+        }
+    }
+    return null;
+}
+
+/** A folder name for a new post: the slug, or slug-2, slug-3... if taken. */
+function new_post_folder($userDirFs, $slug) {
+    $name = $slug;
+    for ($n = 2; file_exists($userDirFs . $name); $n++) {
+        $name = $slug . "-" . $n;
+    }
+    return $name;
+}
+
+function remove_dir($dir) {
+    $dir = rtrim($dir, "/");
+    if (!is_dir($dir) || is_link($dir)) return;
+    foreach (scandir($dir) as $entry) {
+        if ($entry === '.' || $entry === '..') continue;
+        $path = $dir . "/" . $entry;
+        if (is_dir($path) && !is_link($path)) {
+            remove_dir($path);
+        } else {
+            unlink($path);
+        }
+    }
+    rmdir($dir);
+}
 
 /**
  * Reduce text HTML from the app's editor to safe formatting markup.

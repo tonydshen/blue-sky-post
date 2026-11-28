@@ -1,0 +1,12 @@
+<?php
+// bluesky_db.php - connection settings for the Blue Sky Post customer database
+//
+// Copy to $DOCUMENT_ROOT/includes/bluesky_db.php on the server (next to db.php)
+// and fill in the password. That copy is NOT in git: never commit the real
+// password. test3.php and bsp-register.php read it with include.
+return [
+    'host'   => 'localhost',
+    'dbname' => 'bluesky',
+    'user'   => 'bluesky_app',
+    'pass'   => 'CHANGE_ME',
+];

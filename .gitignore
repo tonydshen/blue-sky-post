@@ -40,3 +40,6 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Real DB password file (only the .example is committed)
+includes/bluesky_db.php
