@@ -229,6 +229,8 @@ export default function BlueSkyApp() {
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [removeSheetOpen, setRemoveSheetOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
+  // Link to the user's most recent upload (Home screen "View your post")
+  const [lastPostUrl, setLastPostUrl] = useState<string | null>(null);
   const [locationEnabled, setLocationEnabled] = useState(true);
   const [loaded, setLoaded] = useState(false);
 
@@ -247,6 +249,8 @@ export default function BlueSkyApp() {
       const savedProfile = await AsyncStorage.getItem("@user_profile");
       const savedSettings = await AsyncStorage.getItem("@location_setting");
       const savedDraft = await AsyncStorage.getItem("@post_draft");
+      const savedPostUrl = await AsyncStorage.getItem("@last_post_url");
+      if (savedPostUrl) setLastPostUrl(savedPostUrl);
       if (savedProfile) setProfile(JSON.parse(savedProfile));
       if (savedSettings) setLocationEnabled(JSON.parse(savedSettings));
       if (savedDraft) {
@@ -280,17 +284,21 @@ export default function BlueSkyApp() {
     AsyncStorage.setItem("@post_draft", JSON.stringify(draft));
   }, [loaded, postTitle, postDescription, items]);
 
-  // Shows the post-creation congratulations alert once, then clears the flag
+  const showCongrats = () =>
+    Alert.alert(
+      "Thank You!",
+      "You have successfully created your post. Congrats. Your post will stay on our server for 24 hours.\n\n" +
+        "We will email you before your post is removed. You may simply respond to our email to keep it longer with us if you want to.\n\n" +
+        "Thank you for using Blue Sky Post.",
+    );
+
+  // After "View Post" opened the browser: congratulate once on return, then
+  // clear the flag
   const maybeShowCongrats = async () => {
     const flag = await AsyncStorage.getItem("@show_congrats");
     if (flag === "1") {
       await AsyncStorage.removeItem("@show_congrats");
-      Alert.alert(
-        "Thank You!",
-        "You have successfully created your post. Congrats. Your post will stay on our server for 24 hours.\n\n" +
-          "We will email you before your post is removed. You may simply respond to our email to keep it longer with us if you want to.\n\n" +
-          "Thank you for using Blue Sky Post.",
-      );
+      showCongrats();
     }
   };
 
@@ -541,11 +549,15 @@ export default function BlueSkyApp() {
 
       const result = await postFormData(UPLOAD_URL, formData);
       if (result.ok) {
-        // Mark that a post was created so we congratulate the user on return.
         // The user's content is intentionally retained (not cleared).
-        await AsyncStorage.setItem("@show_congrats", "1");
+        // Remember the link for the Home screen's "View your post" button.
+        setLastPostUrl(result.url);
+        AsyncStorage.setItem("@last_post_url", result.url);
         // SUCCESS ALERT WITH ACTION BUTTON. A post whose title matches one of
         // the user's earlier posts replaces it (same link).
+        // The congratulations come after this alert, never on top of it:
+        // View Post leaves the app, so they're shown on return (flag);
+        // Done shows them right away.
         const updated = result.action === "updated";
         Alert.alert(
           updated ? "Post Updated!" : "Post Live!",
@@ -553,9 +565,16 @@ export default function BlueSkyApp() {
             ? "Your post with this title has been updated. Its link stays the same."
             : "Your post is ready to view.",
           [
-            { text: "View Post", onPress: () => Linking.openURL(result.url) },
-            { text: "Done", style: "cancel" },
+            {
+              text: "View Post",
+              onPress: async () => {
+                await AsyncStorage.setItem("@show_congrats", "1");
+                Linking.openURL(result.url);
+              },
+            },
+            { text: "Done", style: "cancel", onPress: showCongrats },
           ],
+          { cancelable: false },
         );
       } else if (result.registered === false && result.register_url) {
         askToRegister(result.register_url);
@@ -591,7 +610,7 @@ export default function BlueSkyApp() {
         />
       </View>
 
-      {/* Toolbar: Photo, Video, Document, Text, Upload */}
+      {/* Toolbar: Photo, Video, Document, Text, Upload, View (your post) */}
       <View style={styles.iconBar}>
         <IconBtn icon="📷" label="Photo" onPress={pickPhotos} />
         <IconBtn icon="🎬" label="Video" onPress={pickVideos} />
@@ -603,6 +622,14 @@ export default function BlueSkyApp() {
           onPress={uploadToDCL}
           loading={uploading}
           disabled={uploading}
+        />
+        {/* Opens the most recent upload; greyed out until there is one */}
+        <IconBtn
+          icon="🌐"
+          label="View"
+          a11yLabel="View your post online"
+          onPress={() => lastPostUrl && Linking.openURL(lastPostUrl)}
+          disabled={!lastPostUrl || uploading}
         />
       </View>
 
@@ -899,11 +926,16 @@ export default function BlueSkyApp() {
 }
 
 // --- Components ---
-const IconBtn = ({ icon, label, onPress, loading, disabled }: any) => (
+// a11yLabel: fuller name for screen readers when the visible label is short
+const IconBtn = ({ icon, label, a11yLabel, onPress, loading, disabled }: any) => (
   <TouchableOpacity
-    style={styles.iconBtn}
+    // Greyed out when disabled, except while showing the upload spinner
+    style={[styles.iconBtn, disabled && !loading && styles.iconBtnDisabled]}
     onPress={onPress}
     disabled={disabled}
+    accessibilityRole="button"
+    accessibilityLabel={a11yLabel || label}
+    accessibilityState={{ disabled: !!disabled }}
   >
     {loading ? (
       <ActivityIndicator color="#007bff" />
@@ -1619,6 +1651,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingVertical: 6,
   },
+  iconBtnDisabled: {
+    opacity: 0.35,
+  },
   iconGlyph: {
     fontSize: 24,
   },
@@ -1626,6 +1661,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: "#666",
     marginTop: 4,
+    textAlign: "center",
   },
   textCard: {
     marginBottom: 15,
