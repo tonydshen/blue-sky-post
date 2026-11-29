@@ -9,6 +9,8 @@
 
 ini_set('display_errors', 0); // Keep clean JSON outputs for the mobile app
 error_reporting(E_ALL);
+// Post dates in Houston time (PHP on the server defaults to UTC)
+date_default_timezone_set('America/Chicago');
 
 // 1. CONFIGURATION
 $baseDir = "/var/www/html/tmp/php/uploads/";
